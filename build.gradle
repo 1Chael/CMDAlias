@@ -50,6 +50,56 @@ tasks.register('fabricRegressionTest', JavaExec) {
 
 check.dependsOn fabricRegressionTest
 
+def serverProbeJar = tasks.register('snapshot8ProbeJar', Jar) {
+	dependsOn testClasses
+	archiveFileName = 'cmdalias-server-probe.jar'
+	destinationDirectory = layout.buildDirectory.dir('test-support')
+	from(sourceSets.test.output.classesDirs) {
+		include 'net/cmdalias/Snapshot8ServerProbe*.class'
+	}
+	from('src/test/server/fabric.mod.json')
+}
+
+tasks.register('snapshot8ServerTest', JavaExec) {
+	group = 'verification'
+	description = 'Starts an isolated Fabric server and checks production command permissions and live alias edits.'
+	dependsOn jar, serverProbeJar
+	classpath = sourceSets.main.runtimeClasspath - sourceSets.main.output
+	mainClass = 'net.fabricmc.loader.impl.launch.knot.KnotServer'
+	systemProperty 'fabric.development', 'true'
+	args 'nogui'
+	jvmArgs '-XX:ActiveProcessorCount=4', '-Xmx2G'
+	def run = layout.buildDirectory.dir("snapshot8-server/${UUID.randomUUID()}").get().asFile
+	workingDir = run
+	doFirst {
+		def eulaPath = project.findProperty('testEulaFile')
+		if (!eulaPath || !file(eulaPath).isFile() || !file(eulaPath).readLines().contains('eula=true')) {
+			throw new GradleException('Set -PtestEulaFile to a previously accepted Minecraft server eula.txt.')
+		}
+		copy {
+			from file(eulaPath)
+			rename { 'eula.txt' }
+			into run
+		}
+		copy {
+			from 'src/test/server'
+			exclude 'fabric.mod.json'
+			into run
+		}
+		copy {
+			from tasks.named('jar'), serverProbeJar
+			into new File(run, 'mods')
+		}
+	}
+	doLast {
+		def result = new File(run, 'probe-result.txt')
+		if (!result.isFile() || !result.text.startsWith('PASS:')) {
+			throw new GradleException("Dedicated server regression failed. See ${new File(run, 'logs/latest.log')}.")
+		}
+		println "${result.text.trim()} (${result})"
+	}
+}
+
 processResources {
 	inputs.property "version", project.version
 

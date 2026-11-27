@@ -5,7 +5,6 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.google.gson.annotations.SerializedName;
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.suggestion.Suggestions;
@@ -13,10 +12,14 @@ import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.StringArgument;
+import net.minecraft.commands.suggestions.SuggestionContext;
+import net.minecraft.commands.suggestions.SuggestionProviders;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.Permissions;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -41,8 +44,7 @@ public final class AliasManager {
 	private final AliasCommandTree<CommandSourceStack> commandTree = new AliasCommandTree<>((context, command) -> {
 		context.getSource().getServer().getCommands().performPrefixedCommand(context.getSource(), command);
 		return 1;
-	});
-	private MinecraftServer server;
+	}, AliasPermissionCheck::wrap, StringArgument.greedyString(), AliasPermissionCheck::parse);
 
 	public AliasManager() {
 		this(FabricLoader.getInstance().getConfigDir().resolve(CmdAliasMod.MOD_ID + ".json"));
@@ -98,34 +100,38 @@ public final class AliasManager {
 	}
 
 	public void setServer(MinecraftServer server) {
-		CommandDispatcher<CommandSourceStack> currentDispatcher = server.getCommands().getDispatcher();
-		this.server = server;
+		activateDispatcher(server);
+		syncCommands(server);
+	}
+
+	private void activateDispatcher(MinecraftServer server) {
+		CommandTreeAccess commands = (CommandTreeAccess) server.getCommands();
+		CommandDispatcher<CommandSourceStack> currentDispatcher = commands.cmdalias$dispatcher();
 		if (!commandTree.isDispatcher(currentDispatcher)) {
 			commandTree.attach(currentDispatcher, aliases);
+			commands.cmdalias$refresh();
 		}
-		syncCommands();
 	}
 
 	public void clearServer() {
-		server = null;
 		commandTree.clear();
 	}
 
 	private LiteralArgumentBuilder<CommandSourceStack> buildAdminCommand() {
 		return Commands.literal("cmdalias")
-			.requires(Commands.hasPermission(Commands.LEVEL_ADMINS))
+			.requires(Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_ADMIN)))
 			.then(Commands.literal("add")
-				.then(Commands.argument("alias", StringArgumentType.word())
-					.then(Commands.argument("command", StringArgumentType.greedyString())
+				.then(Commands.argument("alias", StringArgument.word())
+					.then(Commands.argument("command", StringArgument.greedyString())
 						.executes(context -> addAlias(
 							context,
-							StringArgumentType.getString(context, "alias"),
-							StringArgumentType.getString(context, "command")
+							StringArgument.getString(context, "alias"),
+							StringArgument.getString(context, "command")
 						)))))
 			.then(Commands.literal("del")
-				.then(Commands.argument("alias", StringArgumentType.word())
-					.suggests(this::suggestAliases)
-					.executes(context -> deleteAlias(context, StringArgumentType.getString(context, "alias")))))
+				.then(Commands.argument("alias", StringArgument.word())
+					.suggests(SuggestionProviders.serverOnly((server, context, builder) -> suggestAliases(builder)))
+					.executes(context -> deleteAlias(context, StringArgument.getString(context, "alias")))))
 			.then(Commands.literal("list")
 				.executes(this::listAliases));
 	}
@@ -148,6 +154,8 @@ public final class AliasManager {
 			return 0;
 		}
 
+		MinecraftServer server = context.getSource().getServer();
+		activateDispatcher(server);
 		boolean replacingExistingAlias = aliases.containsKey(alias);
 		if (commandTree.hasConflict(alias)) {
 			context.getSource().sendFailure(Component.literal("Cannot register '/" + alias + "' because another command already uses that name."));
@@ -160,9 +168,9 @@ public final class AliasManager {
 		}
 
 		aliases.put(alias, command);
-		commandTree.rebuild(aliases);
+		rebuildAliases(server);
 		save();
-		syncCommands();
+		syncCommands(server);
 
 		String action = replacingExistingAlias ? "Updated" : "Added";
 		context.getSource().sendSuccess(() -> Component.literal(action + " alias '/" + alias + "' -> '" + command + "'."), true);
@@ -176,10 +184,12 @@ public final class AliasManager {
 			return 0;
 		}
 
+		MinecraftServer server = context.getSource().getServer();
+		activateDispatcher(server);
 		aliases.remove(alias);
-		commandTree.rebuild(aliases);
+		rebuildAliases(server);
 		save();
-		syncCommands();
+		syncCommands(server);
 
 		context.getSource().sendSuccess(() -> Component.literal("Deleted alias '/" + alias + "'."), true);
 		return 1;
@@ -199,14 +209,16 @@ public final class AliasManager {
 		return aliases.size();
 	}
 
-	private CompletableFuture<Suggestions> suggestAliases(CommandContext<CommandSourceStack> context, SuggestionsBuilder builder) {
-		return SharedSuggestionProvider.suggest(aliases.keySet(), builder);
+	private CompletableFuture<Suggestions> suggestAliases(SuggestionsBuilder builder) {
+		return SuggestionContext.suggest(aliases.keySet(), builder);
 	}
 
-	private void syncCommands() {
-		if (server == null) {
-			return;
-		}
+	private void rebuildAliases(MinecraftServer server) {
+		commandTree.rebuild(aliases);
+		((CommandTreeAccess) server.getCommands()).cmdalias$refresh();
+	}
+
+	private void syncCommands(MinecraftServer server) {
 
 		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
 			server.getCommands().sendCommands(player);

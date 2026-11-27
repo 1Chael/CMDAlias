@@ -120,7 +120,6 @@ class AliasCommandTreeTest {
 		managerTree.attach(new CommandDispatcher<>(), Map.of("unknown", "/missing"));
 		assertTrue(managerTree.isReady());
 		manager.clearServer();
-		assertNull(readField(manager, "server"));
 		assertNull(readField(managerTree, "dispatcher"));
 		assertTrue(((Map<?, ?>) readField(managerTree, "registeredAliases")).isEmpty());
 	}

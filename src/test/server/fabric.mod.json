@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "cmdalias_snapshot8_probe",
+  "version": "1.0.0",
+  "name": "CMDAlias Dedicated Server Probe",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["net.cmdalias.Snapshot8ServerProbe"]
+  },
+  "depends": {"cmdalias": "*"}
+}

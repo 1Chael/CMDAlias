@@ -1,0 +1,9 @@
+{
+  "aliases": {
+    "custom": "/probe_custom",
+    "loaded": "/probe_private fixed",
+    "loop": "/execute run loop",
+    "open": "/probe_public",
+    "wrapper": "/execute run probe_private wrapped"
+  }
+}

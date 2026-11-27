@@ -1,0 +1,173 @@
+package net.cmdalias;
+
+import com.mojang.authlib.GameProfile;
+import com.google.gson.JsonObject;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.permission.v1.PermissionContext;
+import net.fabricmc.fabric.api.permission.v1.PermissionEvents;
+import net.fabricmc.fabric.api.permission.v1.PermissionNode;
+import net.fabricmc.fabric.api.permission.v1.PermissionPredicates;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.ServerPlayerSuggestionContext;
+import net.minecraft.commands.SuggestionBox;
+import net.minecraft.commands.arguments.StringArgument;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.Permissions;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+public final class Snapshot8ServerProbe implements ModInitializer {
+	private static final PermissionNode<Boolean> PROBE_PERMISSION = PermissionNode.of("cmdalias_probe", "custom");
+	private final List<String> executions = new ArrayList<>();
+	private final RecordingSource output = new RecordingSource();
+	private int assertions;
+
+	@Override
+	public void onInitialize() {
+		PermissionEvents.ON_REQUEST.register(new PermissionEvents.OnRequest() {
+			@Override
+			public <T> T handlePermissionRequest(PermissionContext context, PermissionNode<T> node) {
+				return PROBE_PERMISSION.key().equals(node.key()) ? node.cast(context.permissionLevel() == PermissionLevel.GAMEMASTERS) : null;
+			}
+		});
+		CommandRegistrationCallback.EVENT.register((dispatcher, context, environment) -> {
+			dispatcher.register(Commands.literal("probe_public").executes(command -> record("public")));
+			dispatcher.register(Commands.literal("probe_custom").requires(PermissionPredicates.require(PROBE_PERMISSION))
+				.executes(command -> record("custom")));
+			dispatcher.register(Commands.literal("probe_private")
+				.requires(Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_ADMIN)))
+				.then(Commands.argument("value", StringArgument.greedyString())
+					.executes(command -> record(StringArgument.getString(command, "value")))));
+		});
+		ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+			try {
+				verify(server);
+				String result = "PASS: " + assertions + " dedicated server assertions";
+				Files.writeString(Path.of("probe-result.txt"), result);
+				System.out.println(result);
+			} catch (Exception | AssertionError failure) {
+				throw new IllegalStateException("CMDAlias dedicated server regression failed", failure);
+			} finally {
+				server.halt(false);
+			}
+		});
+	}
+
+	private void verify(MinecraftServer server) throws Exception {
+		var denied = source(server, output, LevelBasedPermissionSet.GAMEMASTER);
+		var allowed = source(server, output, LevelBasedPermissionSet.ADMIN);
+		Path config = Path.of("config/cmdalias.json");
+		String initialConfig = Files.readString(config);
+		require(!denied.permissions().hasPermission(Permissions.COMMANDS_ADMIN), "gamemaster fixture must not be admin");
+		require(allowed.permissions().hasPermission(Permissions.COMMANDS_ADMIN), "admin fixture must have admin permission");
+		reject(server, denied, output, "cmdalias list");
+		reject(server, denied, output, "cmdalias add forbidden /probe_public");
+		reject(server, denied, output, "cmdalias del loaded");
+		require(initialConfig.equals(Files.readString(config)), "denied admin commands changed stored aliases");
+		reject(server, denied, output, "loaded");
+		reject(server, denied, output, "wrapper");
+		reject(server, allowed, output, "loop");
+		execute(server, denied, "open", "public");
+		execute(server, denied, "custom", "custom");
+		reject(server, allowed, output, "custom");
+		execute(server, allowed, "loaded", "fixed");
+		execute(server, allowed, "loaded extra", "fixed extra");
+		execute(server, allowed, "wrapper", "wrapped");
+		execute(server, allowed, "execute run loaded", "fixed");
+
+		server.getCommands().performPrefixedCommand(allowed, "cmdalias add live /probe_private");
+		require(Files.readString(config).contains("\"live\""), "admin add did not persist");
+		reject(server, denied, output, "live denied");
+		execute(server, allowed, "live allowed", "allowed");
+		checkSuggestionPackets(server);
+		server.getCommands().performPrefixedCommand(allowed, "cmdalias del live");
+		require(!Files.readString(config).contains("\"live\""), "admin delete did not persist");
+		reject(server, allowed, output, "live deleted");
+		require(Files.readString(config).contains("\"loaded\""), "original alias was lost");
+	}
+
+	private void checkSuggestionPackets(MinecraftServer server) {
+		JsonObject denied = packetCommands(server, LevelBasedPermissionSet.GAMEMASTER);
+		JsonObject allowed = packetCommands(server, LevelBasedPermissionSet.ADMIN);
+		require(denied.has("open"), "public alias missing from non-admin packet");
+		require(!denied.has("loaded") && !denied.has("live"), "restricted alias leaked into non-admin packet");
+		require(allowed.has("loaded") && allowed.has("live"), "admin packet missing aliases");
+		require(!allowed.has("loop"), "cyclic alias leaked into admin packet");
+		require(denied.has("custom") && !allowed.has("custom"), "packet ignored the Fabric permission provider");
+	}
+
+	private JsonObject packetCommands(MinecraftServer server, PermissionSet permissions) {
+		var player = new ServerPlayer(server, server.overworld(), new GameProfile(UUID.randomUUID(), "AliasProbe"), ClientInformation.createDefault()) {
+			@Override
+			public PermissionSet permissions() {
+				return permissions;
+			}
+		};
+		var received = SuggestionBox.fromPacket(server.getCommands().suggestionBox().toPacket(player));
+		var parsed = received.parse("open", new ServerPlayerSuggestionContext(player)).parseResults();
+		require(!parsed.getReader().canRead() && !parsed.getContext().getNodes().isEmpty(), "public alias was marked restricted in the packet");
+		return received.dumpReport().getAsJsonObject().getAsJsonObject("children");
+	}
+
+	private void reject(MinecraftServer server, CommandSourceStack source, RecordingSource output, String command) {
+		int before = executions.size();
+		output.messages.clear();
+		server.getCommands().performPrefixedCommand(source, command);
+		require(executions.size() == before && !output.messages.isEmpty(), "expected rejection of: " + command);
+	}
+
+	private void execute(MinecraftServer server, CommandSourceStack source, String command, String expected) {
+		int before = executions.size();
+		output.messages.clear();
+		server.getCommands().performPrefixedCommand(source, command);
+		boolean passed = executions.size() == before + 1 && expected.equals(executions.getLast());
+		require(passed, "expected execution of: " + command + "; output=" + output.messages + "; calls=" + executions);
+	}
+
+	private int record(String argument) {
+		executions.add(argument);
+		return 1;
+	}
+
+	private void require(boolean condition, String message) {
+		if (!condition) {
+			throw new AssertionError(message);
+		}
+		assertions++;
+	}
+
+	private static CommandSourceStack source(MinecraftServer server, RecordingSource output, PermissionSet permissions) {
+		return server.createCommandSourceStack().withSource(output).withPermission(permissions);
+	}
+
+	private static final class RecordingSource implements CommandSource {
+		private final List<String> messages = new ArrayList<>();
+
+		@Override
+		public void sendSystemMessage(Component message) { messages.add(message.getString()); }
+
+		@Override
+		public boolean acceptsSuccess() { return true; }
+
+		@Override
+		public boolean acceptsFailure() { return true; }
+
+		@Override
+		public boolean shouldInformAdmins() { return false; }
+	}
+}

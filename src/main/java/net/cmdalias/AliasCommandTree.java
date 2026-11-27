@@ -1,6 +1,8 @@
 package net.cmdalias;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
@@ -16,15 +18,27 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.ToIntBiFunction;
+import java.util.function.UnaryOperator;
 
 final class AliasCommandTree<S> {
 	private final ToIntBiFunction<CommandContext<S>, String> executor;
+	private final UnaryOperator<Predicate<S>> adaptRequirement;
+	private final ArgumentType<String> suffixArgument;
+	private final TargetParser<S> targetParser;
 	private final Map<String, CommandNode<S>> registeredAliases = new HashMap<>();
 	private final ThreadLocal<Set<String>> permissionChecks = new ThreadLocal<>();
 	private CommandDispatcher<S> dispatcher;
 
 	AliasCommandTree(ToIntBiFunction<CommandContext<S>, String> executor) {
+		this(executor, UnaryOperator.identity(), StringArgumentType.greedyString(), CommandDispatcher::parse);
+	}
+
+	AliasCommandTree(ToIntBiFunction<CommandContext<S>, String> executor, UnaryOperator<Predicate<S>> adaptRequirement,
+			ArgumentType<String> suffixArgument, TargetParser<S> targetParser) {
 		this.executor = executor;
+		this.adaptRequirement = adaptRequirement;
+		this.suffixArgument = suffixArgument;
+		this.targetParser = targetParser;
 	}
 
 	void attach(CommandDispatcher<S> dispatcher, Map<String, String> aliases) {
@@ -70,12 +84,12 @@ final class AliasCommandTree<S> {
 
 			Target<S> target = findLiteralTarget(command);
 			LiteralArgumentBuilder<S> builder = LiteralArgumentBuilder.<S>literal(alias)
-				.requires(source -> canUseAlias(alias, command, target, source))
+				.requires(adaptRequirement.apply(source -> canUseAlias(alias, command, target, source)))
 				.executes(context -> execute(context, command));
 			if (target != null) {
 				builder.redirect(target.node());
 			} else {
-				builder.then(RequiredArgumentBuilder.<S, String>argument("cmdalias_arguments", StringArgumentType.greedyString())
+				builder.then(RequiredArgumentBuilder.<S, String>argument("cmdalias_arguments", suffixArgument)
 					.executes(context -> execute(context, command)));
 			}
 			CommandNode<S> node = new AliasCommandNode<>(builder.build());
@@ -133,7 +147,7 @@ final class AliasCommandTree<S> {
 	}
 
 	private boolean canUseTarget(String command, S source) {
-		var parsed = dispatcher.parse(command, source);
+		var parsed = targetParser.parse(dispatcher, command, source);
 		return !parsed.getReader().canRead() && !parsed.getContext().getNodes().isEmpty();
 	}
 
@@ -166,5 +180,10 @@ final class AliasCommandTree<S> {
 	}
 
 	private record Target<S>(CommandNode<S> node, Predicate<S> requirement) {
+	}
+
+	@FunctionalInterface
+	interface TargetParser<S> {
+		ParseResults<S> parse(CommandDispatcher<S> dispatcher, String command, S source);
 	}
 }
